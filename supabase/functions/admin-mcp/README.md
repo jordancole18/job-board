@@ -59,9 +59,9 @@ API key and paste the `MCP_ADMIN_TOKEN` value (sent as `Authorization: Bearer �
 **ChatGPT (connectors / developer mode):** Add a connector → MCP server URL =
 the endpoint above → Authentication = *API key / Bearer* → paste the token.
 
-> If a client can't attach an `Authorization` header, the token may also be
-> supplied as `?token=<token>` on the URL, or an `X-Admin-Token` header. Prefer
-> the header form.
+> Auth is header-only: `Authorization: Bearer <token>`, or an `X-Admin-Token`
+> header. A token is never read from the query string — that would leak the
+> secret into access logs and browser history.
 
 ## 4. Smoke test from the terminal
 
@@ -90,5 +90,10 @@ A missing/wrong token returns `401`.
   account (its `user_id` and `company_name` are the defaults); pass
   `company_name` on `create_job` to post under a different name.
 - Deleting is permanent and cascades tag links. Prefer `set_job_status`
-  (`inactive` / `filled`) unless removal is truly intended.
+  (`inactive` / `filled`) unless removal is truly intended. `delete_job` is
+  marked with the MCP `destructiveHint` annotation, so clients should ask for
+  confirmation before running it.
+- Job postings contain employer-supplied free text. `list_jobs` deliberately
+  omits the long `description`/`requirements` fields (use `get_job` for full
+  detail) to limit how much untrusted prose reaches the model in bulk.
 - Stateless: no session is retained between requests.

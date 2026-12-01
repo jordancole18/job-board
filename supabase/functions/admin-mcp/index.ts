@@ -50,14 +50,14 @@ function tokensMatch(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function extractToken(req: Request, url: URL): string | null {
+// Header-only: a token in the query string would leak into access logs,
+// browser history, and proxies. Both ChatGPT and Claude can send headers.
+function extractToken(req: Request): string | null {
   const auth = req.headers.get("authorization") || "";
   const m = auth.match(/^Bearer\s+(.+)$/i);
   if (m) return m[1].trim();
   const headerToken = req.headers.get("x-admin-token");
   if (headerToken) return headerToken.trim();
-  const queryToken = url.searchParams.get("token");
-  if (queryToken) return queryToken.trim();
   return null;
 }
 
@@ -317,6 +317,22 @@ const TOOLS = [
   },
 ];
 
+// MCP tool behavior hints. Well-behaved clients (e.g. Claude) use these to
+// decide what to confirm — notably destructiveHint gates delete_job behind a
+// user confirmation, which blunts any "instructions" smuggled into a job's
+// employer-supplied text that a read tool surfaces to the model.
+const TOOL_ANNOTATIONS: Record<string, Record<string, boolean>> = {
+  list_jobs: { readOnlyHint: true },
+  get_job: { readOnlyHint: true },
+  list_tags: { readOnlyHint: true },
+  create_job: { readOnlyHint: false, destructiveHint: false },
+  update_job: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  set_job_status: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  set_job_featured: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  set_job_tags: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  delete_job: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+};
+
 // ---------------------------------------------------------------------------
 // Tool implementations
 // ---------------------------------------------------------------------------
@@ -327,7 +343,12 @@ const str = (v: unknown) => (typeof v === "string" ? v : undefined);
 async function callTool(db: SupabaseClient, name: string, args: Args) {
   switch (name) {
     case "list_jobs": {
-      let q = db.from("jobs").select(JOB_SELECT).order("created_at", { ascending: false });
+      // Lean column set for the bulk list: omit the long free-text fields
+      // (description, requirements) so employer-supplied prose isn't dumped
+      // into the model in bulk. Use get_job for full detail.
+      let q = db.from("jobs")
+        .select("id, company_name, title, salary, job_type, work_arrangement, status, is_featured, city, state, created_at")
+        .order("created_at", { ascending: false });
       if (str(args.status)) q = q.eq("status", args.status);
       if (args.featured_only === true) q = q.eq("is_featured", true);
       if (str(args.search)) {
@@ -529,7 +550,9 @@ async function handleRpc(db: SupabaseClient, msg: Record<string, unknown>) {
     case "ping":
       return rpcResult(id, {});
     case "tools/list":
-      return rpcResult(id, { tools: TOOLS });
+      return rpcResult(id, {
+        tools: TOOLS.map((t) => ({ ...t, annotations: TOOL_ANNOTATIONS[t.name] ?? {} })),
+      });
     case "tools/call": {
       const p = (params ?? {}) as Args;
       const name = str(p.name);
@@ -553,8 +576,6 @@ async function handleRpc(db: SupabaseClient, msg: Record<string, unknown>) {
 // ---------------------------------------------------------------------------
 
 Deno.serve(async (req) => {
-  const url = new URL(req.url);
-
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
@@ -573,7 +594,7 @@ Deno.serve(async (req) => {
     console.error("MCP_ADMIN_TOKEN is not configured.");
     return httpJson(rpcError(null, -32000, "Server not configured."), 500);
   }
-  const provided = extractToken(req, url);
+  const provided = extractToken(req);
   if (!provided || !tokensMatch(provided, MCP_ADMIN_TOKEN)) {
     return new Response(JSON.stringify(rpcError(null, -32001, "Unauthorized.")), {
       status: 401,
