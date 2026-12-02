@@ -52,16 +52,39 @@ https://vkszwsghnvoejweewtjc.supabase.co/functions/v1/admin-mcp
 
 ## 3. Connect from Claude or ChatGPT
 
-**Claude (claude.ai / Desktop):** Settings → Connectors → *Add custom connector*
-→ paste the endpoint URL. When asked for authentication, choose a bearer token /
-API key and paste the `MCP_ADMIN_TOKEN` value (sent as `Authorization: Bearer …`).
+The admin token can be supplied two ways. **Use a URL-safe token** (e.g.
+`openssl rand -hex 32`) if you plan to use the path form.
 
-**ChatGPT (connectors / developer mode):** Add a connector → MCP server URL =
-the endpoint above → Authentication = *API key / Bearer* → paste the token.
+**A) Token in the URL path (simplest — works in Claude.ai web with "No sign-in").**
+Append the token to the endpoint and pick "No sign-in" in the connector setup:
 
-> Auth is header-only: `Authorization: Bearer <token>`, or an `X-Admin-Token`
-> header. A token is never read from the query string — that would leak the
-> secret into access logs and browser history.
+```
+https://vkszwsghnvoejweewtjc.supabase.co/functions/v1/admin-mcp/<MCP_ADMIN_TOKEN>
+```
+
+Claude.ai web can only attach a static header via a limited beta, so the path
+form is the reliable option there. Tradeoff: the token lives in the URL
+(rotatable; see below).
+
+**B) Token in a header (ChatGPT, Claude Desktop, request-header beta).**
+Point the connector at the bare endpoint and send the token as any of:
+`Authorization: Bearer <token>`, `x-api-key`, `x-auth-token`, or `x-admin-token`.
+(`x-api-key`/`x-auth-token` are the names Claude.ai auto-allows.)
+
+> Auth is enforced per tool call, not on the whole request: an unauthenticated
+> client can `initialize` and `tools/list` during connector setup, but every
+> `tools/call` (all reads and writes) requires the token. The token is never
+> read from the query string.
+>
+> **ChatGPT note:** creating/editing postings (write tools) requires a ChatGPT
+> **Business/Enterprise** plan; personal plans get read-only custom connectors.
+
+### Geocoding
+
+`create_job`/`update_job` turn city + state into coordinates via Open-Meteo's
+keyless geocoding API (Nominatim/Photon return 403 to the edge runtime's
+datacenter IP). State is matched against the result's `admin1` to disambiguate
+same-named cities.
 
 ## 4. Smoke test from the terminal
 
