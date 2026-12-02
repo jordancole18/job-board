@@ -26,7 +26,7 @@ const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
-    "authorization, x-admin-token, x-client-info, apikey, content-type, mcp-session-id, mcp-protocol-version",
+    "authorization, x-api-key, x-auth-token, x-admin-token, x-client-info, apikey, content-type, mcp-session-id, mcp-protocol-version",
   "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
   "Access-Control-Expose-Headers": "mcp-session-id",
 };
@@ -51,13 +51,20 @@ function tokensMatch(a: string, b: string): boolean {
 }
 
 // Header-only: a token in the query string would leak into access logs,
-// browser history, and proxies. Both ChatGPT and Claude can send headers.
+// browser history, and proxies. Accept several header names so the token can
+// be supplied however the client allows it:
+//   - Authorization: Bearer <token>   (standard; ChatGPT, Claude Desktop)
+//   - x-api-key / x-auth-token         (auto-allowed by Claude.ai custom
+//                                        connectors without header approval)
+//   - x-admin-token                    (our own convenience name)
 function extractToken(req: Request): string | null {
   const auth = req.headers.get("authorization") || "";
   const m = auth.match(/^Bearer\s+(.+)$/i);
   if (m) return m[1].trim();
-  const headerToken = req.headers.get("x-admin-token");
-  if (headerToken) return headerToken.trim();
+  for (const name of ["x-api-key", "x-auth-token", "x-admin-token"]) {
+    const v = req.headers.get(name);
+    if (v) return v.trim();
+  }
   return null;
 }
 
