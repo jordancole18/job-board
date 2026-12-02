@@ -120,21 +120,46 @@ function normalizeState(input: string): string {
   return STATE_ABBREVS[lower] || input.trim();
 }
 
+// Geocode city + state to coordinates. Tries Nominatim first (matches the web
+// app when it answers), then falls back to Photon (komoot) — Nominatim often
+// throttles datacenter IPs like the edge runtime's, whereas Photon is
+// server-friendly. Both are keyless. US-only board, so the query is anchored
+// to the United States.
 async function geocode(city: string, state: string): Promise<{ lat: number; lng: number } | null> {
+  const query = `${city}, ${state}, United States`;
+
+  // 1. Nominatim (OpenStreetMap)
   try {
-    const query = `${city}, ${state}, United States`;
     const res = await fetch(
       `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=1`,
       { headers: { "User-Agent": "AssociationCareersAdminMCP/1.0" } },
     );
-    const data = await res.json();
-    if (Array.isArray(data) && data.length > 0) {
-      return { lat: parseFloat(data[0].lat), lng: parseFloat(data[0].lon) };
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data) && data.length > 0) {
+        const lat = parseFloat(data[0].lat), lng = parseFloat(data[0].lon);
+        if (Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng };
+      }
     }
-    return null;
-  } catch {
-    return null;
-  }
+  } catch { /* fall through to Photon */ }
+
+  // 2. Photon (komoot) — coordinates arrive as [lng, lat]
+  try {
+    const res = await fetch(
+      `https://photon.komoot.io/api?q=${encodeURIComponent(query)}&limit=1`,
+      { headers: { "User-Agent": "AssociationCareersAdminMCP/1.0" } },
+    );
+    if (res.ok) {
+      const j = await res.json();
+      const coords = j?.features?.[0]?.geometry?.coordinates;
+      if (Array.isArray(coords) && coords.length === 2) {
+        const [lng, lat] = coords;
+        if (Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng };
+      }
+    }
+  } catch { /* give up */ }
+
+  return null;
 }
 
 // ---------------------------------------------------------------------------
