@@ -120,18 +120,19 @@ function normalizeState(input: string): string {
   return STATE_ABBREVS[lower] || input.trim();
 }
 
-// Geocode city + state to coordinates. Tries Nominatim first (matches the web
-// app when it answers), then falls back to Photon (komoot) — Nominatim often
-// throttles datacenter IPs like the edge runtime's, whereas Photon is
-// server-friendly. Both are keyless. US-only board, so the query is anchored
-// to the United States.
+// Geocode city + state to coordinates. US-only board.
+// Nominatim (what the web app uses) returns the best results but 403s
+// datacenter IPs like the edge runtime's, so it's only a best-effort first
+// try; the reliable server-side path is Open-Meteo's keyless geocoding API,
+// which answers from the edge and lets us disambiguate same-named cities by
+// state (e.g. Austin TX vs Austin MN).
 async function geocode(city: string, state: string): Promise<{ lat: number; lng: number } | null> {
-  const query = `${city}, ${state}, United States`;
+  const wantState = normalizeState(state).toUpperCase();
 
-  // 1. Nominatim (OpenStreetMap)
+  // 1. Nominatim — best quality when the IP isn't blocked.
   try {
     const res = await fetch(
-      `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=1`,
+      `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(`${city}, ${state}, United States`)}&limit=1`,
       { headers: { "User-Agent": "AssociationCareersAdminMCP/1.0" } },
     );
     if (res.ok) {
@@ -141,20 +142,22 @@ async function geocode(city: string, state: string): Promise<{ lat: number; lng:
         if (Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng };
       }
     }
-  } catch { /* fall through to Photon */ }
+  } catch { /* fall through */ }
 
-  // 2. Photon (komoot) — coordinates arrive as [lng, lat]
+  // 2. Open-Meteo geocoding — keyless, works from the edge runtime.
   try {
     const res = await fetch(
-      `https://photon.komoot.io/api?q=${encodeURIComponent(query)}&limit=1`,
+      `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=10&language=en&format=json`,
       { headers: { "User-Agent": "AssociationCareersAdminMCP/1.0" } },
     );
     if (res.ok) {
       const j = await res.json();
-      const coords = j?.features?.[0]?.geometry?.coordinates;
-      if (Array.isArray(coords) && coords.length === 2) {
-        const [lng, lat] = coords;
-        if (Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng };
+      // deno-lint-ignore no-explicit-any
+      const us = (Array.isArray(j?.results) ? j.results : []).filter((r: any) => r.country_code === "US");
+      // deno-lint-ignore no-explicit-any
+      const pick = us.find((r: any) => r.admin1 && normalizeState(String(r.admin1)).toUpperCase() === wantState) || us[0];
+      if (pick && Number.isFinite(pick.latitude) && Number.isFinite(pick.longitude)) {
+        return { lat: pick.latitude, lng: pick.longitude };
       }
     }
   } catch { /* give up */ }
@@ -423,7 +426,7 @@ async function callTool(db: SupabaseClient, name: string, args: Args) {
 
       const state = normalizeState(String(args.state));
       const geo = await geocode(String(args.city), state);
-      if (!geo) return toolErr(`Could not geocode "${args.city}, ${state}". Check the city and state.`);
+      if (!geo) return toolErr(`Could not geocode "${args.city}, ${state}". Check the city and state spelling.`);
 
       // Resolve tags first so we fail before inserting the job if a tag is bad.
       let tagIds: string[] = [];
