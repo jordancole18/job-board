@@ -537,7 +537,7 @@ async function callTool(db: SupabaseClient, name: string, args: Args) {
 // JSON-RPC / MCP dispatch
 // ---------------------------------------------------------------------------
 
-async function handleRpc(db: SupabaseClient, msg: Record<string, unknown>) {
+async function handleRpc(db: SupabaseClient, msg: Record<string, unknown>, authed: boolean) {
   const { id, method, params } = msg as { id?: unknown; method?: string; params?: Args };
 
   // Notifications (no id) get no response body.
@@ -561,6 +561,11 @@ async function handleRpc(db: SupabaseClient, msg: Record<string, unknown>) {
         tools: TOOLS.map((t) => ({ ...t, annotations: TOOL_ANNOTATIONS[t.name] ?? {} })),
       });
     case "tools/call": {
+      // Auth is enforced here, not on the whole request, so an unauthenticated
+      // client can still initialize and list tools during connector setup.
+      if (!authed) {
+        return rpcError(id, -32001, "Unauthorized: supply the admin token (x-api-key / x-auth-token header, or Authorization: Bearer).");
+      }
       const p = (params ?? {}) as Args;
       const name = str(p.name);
       if (!name) return rpcError(id, -32602, "Missing tool name.");
@@ -582,6 +587,21 @@ async function handleRpc(db: SupabaseClient, msg: Record<string, unknown>) {
 // HTTP entrypoint (Streamable HTTP, stateless)
 // ---------------------------------------------------------------------------
 
+// Wrap one or more JSON-RPC responses as a Server-Sent Events stream — the
+// form Streamable-HTTP clients expect when they send `Accept: text/event-stream`.
+function sse(responses: unknown[]) {
+  const body = responses.map((r) => `event: message\ndata: ${JSON.stringify(r)}\n\n`).join("");
+  return new Response(body, {
+    status: 200,
+    headers: {
+      ...CORS_HEADERS,
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      "Connection": "keep-alive",
+    },
+  });
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -591,23 +611,20 @@ Deno.serve(async (req) => {
   if (req.method === "GET") {
     return new Response("Method Not Allowed", { status: 405, headers: CORS_HEADERS });
   }
-
   if (req.method !== "POST") {
     return new Response("Method Not Allowed", { status: 405, headers: CORS_HEADERS });
   }
 
-  // --- Auth gate ---
   if (!MCP_ADMIN_TOKEN) {
     console.error("MCP_ADMIN_TOKEN is not configured.");
     return httpJson(rpcError(null, -32000, "Server not configured."), 500);
   }
+
+  // Authentication is evaluated here but enforced per-method (only tools/call
+  // requires it). This lets connector setup probes initialize/list tools
+  // without a token, which several clients do before the auth step.
   const provided = extractToken(req);
-  if (!provided || !tokensMatch(provided, MCP_ADMIN_TOKEN)) {
-    return new Response(JSON.stringify(rpcError(null, -32001, "Unauthorized.")), {
-      status: 401,
-      headers: { ...CORS_HEADERS, "Content-Type": "application/json", "WWW-Authenticate": "Bearer" },
-    });
-  }
+  const authed = !!provided && tokensMatch(provided, MCP_ADMIN_TOKEN);
 
   let payload: unknown;
   try {
@@ -620,19 +637,18 @@ Deno.serve(async (req) => {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  // Support a JSON-RPC batch (array) or a single message.
-  if (Array.isArray(payload)) {
-    const responses = [];
-    for (const msg of payload) {
-      const r = await handleRpc(db, msg as Record<string, unknown>);
-      if (r) responses.push(r);
-    }
-    // All notifications → 202 with no body.
-    if (responses.length === 0) return new Response(null, { status: 202, headers: CORS_HEADERS });
-    return httpJson(responses);
+  const wantsSse = (req.headers.get("accept") || "").includes("text/event-stream");
+
+  const messages = Array.isArray(payload) ? payload : [payload];
+  const responses: unknown[] = [];
+  for (const msg of messages) {
+    const r = await handleRpc(db, msg as Record<string, unknown>, authed);
+    if (r) responses.push(r);
   }
 
-  const response = await handleRpc(db, payload as Record<string, unknown>);
-  if (!response) return new Response(null, { status: 202, headers: CORS_HEADERS });
-  return httpJson(response);
+  // Only notifications/responses with no reply → 202, nothing to send back.
+  if (responses.length === 0) return new Response(null, { status: 202, headers: CORS_HEADERS });
+
+  if (wantsSse) return sse(responses);
+  return httpJson(Array.isArray(payload) ? responses : responses[0]);
 });
