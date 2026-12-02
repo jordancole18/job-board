@@ -50,13 +50,13 @@ function tokensMatch(a: string, b: string): boolean {
   return diff === 0;
 }
 
-// Header-only: a token in the query string would leak into access logs,
-// browser history, and proxies. Accept several header names so the token can
-// be supplied however the client allows it:
-//   - Authorization: Bearer <token>   (standard; ChatGPT, Claude Desktop)
-//   - x-api-key / x-auth-token         (auto-allowed by Claude.ai custom
-//                                        connectors without header approval)
-//   - x-admin-token                    (our own convenience name)
+// The admin token may arrive two ways:
+//   1. A header — Authorization: Bearer <token>, or x-api-key / x-auth-token
+//      (auto-allowed by Claude.ai custom connectors) / x-admin-token.
+//   2. A trailing URL path segment — .../admin-mcp/<token>. This is for
+//      clients (e.g. Claude.ai web without the request-header beta) that can
+//      only take a bare URL with "No sign-in"; the URL itself carries the key.
+// Header wins if both are present. Use a URL-safe token (no "/") for path use.
 function extractToken(req: Request): string | null {
   const auth = req.headers.get("authorization") || "";
   const m = auth.match(/^Bearer\s+(.+)$/i);
@@ -64,6 +64,15 @@ function extractToken(req: Request): string | null {
   for (const name of ["x-api-key", "x-auth-token", "x-admin-token"]) {
     const v = req.headers.get(name);
     if (v) return v.trim();
+  }
+  const marker = "/admin-mcp/";
+  const path = new URL(req.url).pathname;
+  const i = path.indexOf(marker);
+  if (i !== -1) {
+    const seg = path.slice(i + marker.length).split("/")[0];
+    if (seg) {
+      try { return decodeURIComponent(seg).trim(); } catch { return seg.trim(); }
+    }
   }
   return null;
 }
